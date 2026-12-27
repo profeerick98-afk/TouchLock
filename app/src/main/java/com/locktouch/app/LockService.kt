@@ -413,7 +413,10 @@ class LockService : Service() {
             screenHeight = dm.heightPixels
         }
 
-        val blockerParams = buildBlockerParams(screenWidth, screenHeight)
+        // Cuadrado del lado mayor: cubre la pantalla aunque gire estando bloqueada
+        val side = maxOf(screenWidth, screenHeight)
+
+        val blockerParams = buildBlockerParams(side, side)
 
         blockerView = view
         try {
@@ -421,7 +424,7 @@ class LockService : Service() {
         } catch (_: Exception) {
             useAccessibility = false
             activeWm = windowManager
-            val fallbackParams = buildBlockerParams(screenWidth, screenHeight)
+            val fallbackParams = buildBlockerParams(side, side)
             try {
                 activeWm.addView(view, fallbackParams)
             } catch (_: Exception) {
