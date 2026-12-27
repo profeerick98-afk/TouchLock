@@ -5,8 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
@@ -59,6 +61,16 @@ class LockService : Service() {
     }
 
     private lateinit var windowManager: WindowManager
+    // Ventana que aloja el bloqueo: la normal o la de accesibilidad
+    private lateinit var activeWm: WindowManager
+    private var useAccessibility = false
+
+    // Salida de emergencia: apagar la pantalla desbloquea
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            unlockScreen()
+        }
+    }
     private lateinit var prefs: SharedPreferences
 
     private var floatingButton: ImageButton? = null
@@ -79,6 +91,9 @@ class LockService : Service() {
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         createNotificationChannel()
+        activeWm = windowManager
+        registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+        LockAccessibilityService.onDisconnected = { unlockScreen() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -193,6 +208,9 @@ class LockService : Service() {
     }
 
     private fun overlayType(): Int {
+        if (useAccessibility) {
+            return WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        }
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
@@ -239,7 +257,18 @@ class LockService : Service() {
         buttonParams = params
 
         applyVisualStyle()
-        windowManager.addView(btn, params)
+        activeWm.addView(btn, params)
+    }
+
+    private fun removeFloatingButton() {
+        floatingButton?.let {
+            try {
+                activeWm.removeView(it)
+            } catch (_: Exception) {
+            }
+        }
+        floatingButton = null
+        buttonParams = null
     }
 
     private fun setupTouchAndDrag(btn: ImageButton, params: WindowManager.LayoutParams) {
@@ -273,7 +302,7 @@ class LockService : Service() {
                         params.x = (initialX + dx).coerceIn(0, maxX)
                         params.y = (initialY + dy).coerceIn(0, maxY)
                         try {
-                            windowManager.updateViewLayout(btn, params)
+                            activeWm.updateViewLayout(btn, params)
                         } catch (_: Exception) {
                         }
                     }
@@ -322,6 +351,12 @@ class LockService : Service() {
         if (isScreenLocked) return
         isScreenLocked = true
 
+        removeFloatingButton()
+        val access = LockAccessibilityService.instance
+        useAccessibility = access != null
+        activeWm = access?.getSystemService(Context.WINDOW_SERVICE) as WindowManager?
+            ?: windowManager
+
         val view = View(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
             isClickable = true
@@ -345,21 +380,18 @@ class LockService : Service() {
             PixelFormat.TRANSLUCENT
         )
 
-        blockerView = view
-        windowManager.addView(view, blockerParams)
-
-        // Mantiene el candado flotante POR ENCIMA de la capa bloqueadora
-        val btn = floatingButton
-        val bParams = buttonParams
-        if (btn != null && bParams != null) {
-            try {
-                windowManager.removeView(btn)
-                windowManager.addView(btn, bParams)
-            } catch (_: Exception) {
-            }
+        // Cubrir también las barras del sistema y la muesca de la cámara
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            blockerParams.fitInsetsTypes = 0
+            blockerParams.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         }
 
-        applyVisualStyle()
+        blockerView = view
+        activeWm.addView(view, blockerParams)
+
+        // El candado se crea después para quedar POR ENCIMA del bloqueo
+        showFloatingButton()
         handler.removeCallbacks(fadeRunnable)
         handler.postDelayed(fadeRunnable, FADE_DELAY_MS)
         vibrateFeedback(45)
@@ -378,16 +410,18 @@ class LockService : Service() {
         if (!isScreenLocked) return
         isScreenLocked = false
 
+        handler.removeCallbacks(fadeRunnable)
+        removeFloatingButton()
         blockerView?.let {
             try {
-                windowManager.removeView(it)
+                activeWm.removeView(it)
             } catch (_: Exception) {
             }
         }
         blockerView = null
-
-        handler.removeCallbacks(fadeRunnable)
-        applyVisualStyle()
+        useAccessibility = false
+        activeWm = windowManager
+        showFloatingButton()
         vibrateFeedback(25)
         updateNotification()
         Toast.makeText(this, "Pantalla desbloqueada", Toast.LENGTH_SHORT).show()
@@ -414,7 +448,7 @@ class LockService : Service() {
         val params = buttonParams ?: return
         placeInsideScreen(params)
         try {
-            windowManager.updateViewLayout(btn, params)
+            activeWm.updateViewLayout(btn, params)
         } catch (_: Exception) {
         }
     }
@@ -450,7 +484,7 @@ class LockService : Service() {
             params.height = sizePx
             placeInsideScreen(params)
             try {
-                windowManager.updateViewLayout(btn, params)
+                activeWm.updateViewLayout(btn, params)
             } catch (_: Exception) {
             }
         }
@@ -481,21 +515,16 @@ class LockService : Service() {
         isRunning = false
         isScreenLocked = false
 
+        unregisterReceiver(screenOffReceiver)
+        LockAccessibilityService.onDisconnected = null
+        removeFloatingButton()
         blockerView?.let {
             try {
-                windowManager.removeView(it)
+                activeWm.removeView(it)
             } catch (_: Exception) {
             }
         }
         blockerView = null
-
-        floatingButton?.let {
-            try {
-                windowManager.removeView(it)
-            } catch (_: Exception) {
-            }
-        }
-        floatingButton = null
 
         super.onDestroy()
     }

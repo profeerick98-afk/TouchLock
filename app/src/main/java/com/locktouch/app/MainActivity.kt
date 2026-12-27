@@ -35,6 +35,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var alphaValueText: TextView
     private lateinit var sizeValueText: TextView
     private lateinit var overlayPermButton: Button
+    private lateinit var accessButton: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -121,6 +122,17 @@ class MainActivity : AppCompatActivity() {
                 setOnClickListener { openOverlayPermission() }
             }
             addView(overlayPermButton)
+
+            accessButton = Button(this@MainActivity).apply {
+                text = "Activar bloqueo de botones (Accesibilidad)"
+                setAllCaps(false)
+                setTextColor(Color.parseColor("#1565C0"))
+                setBackgroundColor(Color.TRANSPARENT)
+                setOnClickListener {
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                }
+            }
+            addView(accessButton)
         }
         root.addView(mainCard)
 
@@ -332,6 +344,8 @@ class MainActivity : AppCompatActivity() {
     private fun refreshStatus() {
         val hasPerm = hasOverlayPermission()
         overlayPermButton.visibility = if (hasPerm) TextView.GONE else TextView.VISIBLE
+        accessButton.visibility =
+            if (LockAccessibilityService.instance != null) TextView.GONE else TextView.VISIBLE
 
         if (LockService.isRunning) {
             statusText.text = "Estado: Candado flotante activo"
