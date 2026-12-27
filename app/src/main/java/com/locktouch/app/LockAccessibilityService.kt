@@ -30,4 +30,10 @@ class LockAccessibilityService : AccessibilityService() {
         instance = null
         return super.onUnbind(intent)
     }
+
+    override fun onDestroy() {
+        onDisconnected?.invoke()
+        instance = null
+        super.onDestroy()
+    }
 }
