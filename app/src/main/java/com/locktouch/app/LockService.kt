@@ -19,10 +19,11 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.provider.Settings
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.Settings
+import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -61,11 +62,9 @@ class LockService : Service() {
     }
 
     private lateinit var windowManager: WindowManager
-    // Ventana que aloja el bloqueo: la normal o la de accesibilidad
     private lateinit var activeWm: WindowManager
     private var useAccessibility = false
 
-    // Salida de emergencia: apagar la pantalla desbloquea
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             unlockScreen()
@@ -347,6 +346,29 @@ class LockService : Service() {
         }
     }
 
+    private fun buildBlockerParams(width: Int, height: Int): WindowManager.LayoutParams {
+        return WindowManager.LayoutParams(
+            width,
+            height,
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                fitInsetsTypes = 0
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+        }
+    }
+
     private fun lockScreen() {
         if (isScreenLocked) return
         isScreenLocked = true
@@ -357,8 +379,16 @@ class LockService : Service() {
         activeWm = access?.getSystemService(Context.WINDOW_SERVICE) as WindowManager?
             ?: windowManager
 
+        if (!useAccessibility) {
+            Toast.makeText(
+                this,
+                "Aviso: Accesibilidad inactiva; la barra inferior puede no bloquearse",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+
         val view = View(this).apply {
-            setBackgroundColor(Color.TRANSPARENT)
+            setBackgroundColor(Color.argb(1, 0, 0, 0))
             isClickable = true
             isFocusable = false
             setOnTouchListener { _, event ->
@@ -369,28 +399,40 @@ class LockService : Service() {
             }
         }
 
-        val blockerParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            overlayType(),
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        )
-
-        // Cubrir también las barras del sistema y la muesca de la cámara
+        val screenWidth: Int
+        val screenHeight: Int
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            blockerParams.fitInsetsTypes = 0
-            blockerParams.layoutInDisplayCutoutMode =
-                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            val bounds = activeWm.maximumWindowMetrics.bounds
+            screenWidth = bounds.width()
+            screenHeight = bounds.height()
+        } else {
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            activeWm.defaultDisplay.getRealMetrics(dm)
+            screenWidth = dm.widthPixels
+            screenHeight = dm.heightPixels
         }
 
-        blockerView = view
-        activeWm.addView(view, blockerParams)
+        val blockerParams = buildBlockerParams(screenWidth, screenHeight)
 
-        // El candado se crea después para quedar POR ENCIMA del bloqueo
+        blockerView = view
+        try {
+            activeWm.addView(view, blockerParams)
+        } catch (_: Exception) {
+            useAccessibility = false
+            activeWm = windowManager
+            val fallbackParams = buildBlockerParams(screenWidth, screenHeight)
+            try {
+                activeWm.addView(view, fallbackParams)
+            } catch (_: Exception) {
+                blockerView = null
+                isScreenLocked = false
+                showFloatingButton()
+                Toast.makeText(this, "No se pudo activar la capa de bloqueo", Toast.LENGTH_SHORT).show()
+                return
+            }
+        }
+
         showFloatingButton()
         handler.removeCallbacks(fadeRunnable)
         handler.postDelayed(fadeRunnable, FADE_DELAY_MS)
@@ -433,7 +475,6 @@ class LockService : Service() {
         handler.postDelayed(fadeRunnable, FADE_DELAY_MS)
     }
 
-    // Usa la posición guardada, sin salirse de la pantalla actual
     private fun placeInsideScreen(params: WindowManager.LayoutParams) {
         val metrics = resources.displayMetrics
         val maxX = (metrics.widthPixels - params.width).coerceAtLeast(0)
@@ -462,9 +503,9 @@ class LockService : Service() {
         val alphaPercent = prefs.getInt(KEY_ALPHA, 65).coerceIn(10, 100)
 
         val bgColor = if (isScreenLocked) {
-            Color.argb(220, 211, 47, 47) // Rojo translúcido al bloquear
+            Color.argb(220, 211, 47, 47)
         } else {
-            Color.argb(210, 30, 136, 229) // Azul translúcido listo
+            Color.argb(210, 30, 136, 229)
         }
 
         val bg = GradientDrawable().apply {
