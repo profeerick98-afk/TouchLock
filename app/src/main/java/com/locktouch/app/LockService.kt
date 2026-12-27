@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
@@ -16,6 +17,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.provider.Settings
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -48,6 +50,8 @@ class LockService : Service() {
 
         private const val CHANNEL_ID = "locktouch_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val FADE_DELAY_MS = 3000L
+        private const val FADED_ALPHA = 0.08f
 
         @Volatile
         var isRunning: Boolean = false
@@ -66,7 +70,9 @@ class LockService : Service() {
     private var lastTapTime = 0L
 
     private val handler = Handler(Looper.getMainLooper())
-    private val dimRunnable = Runnable { applyVisualStyle() }
+    private val fadeRunnable = Runnable {
+        if (isScreenLocked) floatingButton?.alpha = FADED_ALPHA
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -94,8 +100,17 @@ class LockService : Service() {
         }
 
         if (!isRunning) {
-            isRunning = true
             startInForeground()
+            if (!Settings.canDrawOverlays(this)) {
+                Toast.makeText(
+                    this,
+                    "Falta el permiso para mostrar sobre otras apps",
+                    Toast.LENGTH_LONG
+                ).show()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            isRunning = true
             showFloatingButton()
         } else {
             applyVisualStyle()
@@ -198,9 +213,6 @@ class LockService : Service() {
         if (floatingButton != null) return
 
         val sizePx = dpToPx(prefs.getInt(KEY_SIZE_DP, 56))
-        val startX = prefs.getInt(KEY_POS_X, 24)
-        val startY = prefs.getInt(KEY_POS_Y, 320)
-
         val btn = ImageButton(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             val pad = (sizePx * 0.22f).toInt()
@@ -218,9 +230,8 @@ class LockService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = startX
-            y = startY
         }
+        placeInsideScreen(params)
 
         setupTouchAndDrag(btn, params)
 
@@ -255,7 +266,7 @@ class LockService : Service() {
                     if (abs(dx) > touchSlopPx || abs(dy) > touchSlopPx) {
                         isDragging = true
                     }
-                    if (isDragging) {
+                    if (isDragging && !isScreenLocked) {
                         val metrics = resources.displayMetrics
                         val maxX = (metrics.widthPixels - params.width).coerceAtLeast(0)
                         val maxY = (metrics.heightPixels - params.height).coerceAtLeast(0)
@@ -269,13 +280,13 @@ class LockService : Service() {
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (isDragging) {
+                    if (!isDragging) {
+                        handleButtonTap()
+                    } else if (!isScreenLocked) {
                         prefs.edit()
                             .putInt(KEY_POS_X, params.x)
                             .putInt(KEY_POS_Y, params.y)
                             .apply()
-                    } else {
-                        handleButtonTap()
                     }
                     true
                 }
@@ -303,7 +314,7 @@ class LockService : Service() {
             tapCount = 0
             unlockScreen()
         } else {
-            highlightButtonTemporarily()
+            showThenFade()
         }
     }
 
@@ -317,7 +328,7 @@ class LockService : Service() {
             isFocusable = false
             setOnTouchListener { _, event ->
                 if (event.action == MotionEvent.ACTION_DOWN) {
-                    highlightButtonTemporarily()
+                    showThenFade()
                 }
                 true
             }
@@ -349,6 +360,8 @@ class LockService : Service() {
         }
 
         applyVisualStyle()
+        handler.removeCallbacks(fadeRunnable)
+        handler.postDelayed(fadeRunnable, FADE_DELAY_MS)
         vibrateFeedback(45)
         updateNotification()
 
@@ -373,17 +386,37 @@ class LockService : Service() {
         }
         blockerView = null
 
-        handler.removeCallbacks(dimRunnable)
+        handler.removeCallbacks(fadeRunnable)
         applyVisualStyle()
         vibrateFeedback(25)
         updateNotification()
         Toast.makeText(this, "Pantalla desbloqueada", Toast.LENGTH_SHORT).show()
     }
 
-    private fun highlightButtonTemporarily() {
-        handler.removeCallbacks(dimRunnable)
+    private fun showThenFade() {
+        handler.removeCallbacks(fadeRunnable)
         floatingButton?.alpha = 0.90f
-        handler.postDelayed(dimRunnable, 1100)
+        handler.postDelayed(fadeRunnable, FADE_DELAY_MS)
+    }
+
+    // Usa la posición guardada, sin salirse de la pantalla actual
+    private fun placeInsideScreen(params: WindowManager.LayoutParams) {
+        val metrics = resources.displayMetrics
+        val maxX = (metrics.widthPixels - params.width).coerceAtLeast(0)
+        val maxY = (metrics.heightPixels - params.height).coerceAtLeast(0)
+        params.x = prefs.getInt(KEY_POS_X, 24).coerceIn(0, maxX)
+        params.y = prefs.getInt(KEY_POS_Y, 320).coerceIn(0, maxY)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val btn = floatingButton ?: return
+        val params = buttonParams ?: return
+        placeInsideScreen(params)
+        try {
+            windowManager.updateViewLayout(btn, params)
+        } catch (_: Exception) {
+        }
     }
 
     private fun applyVisualStyle() {
@@ -415,9 +448,7 @@ class LockService : Service() {
         if (params.width != sizePx || params.height != sizePx) {
             params.width = sizePx
             params.height = sizePx
-            val metrics = resources.displayMetrics
-            params.x = params.x.coerceIn(0, (metrics.widthPixels - sizePx).coerceAtLeast(0))
-            params.y = params.y.coerceIn(0, (metrics.heightPixels - sizePx).coerceAtLeast(0))
+            placeInsideScreen(params)
             try {
                 windowManager.updateViewLayout(btn, params)
             } catch (_: Exception) {
@@ -446,7 +477,7 @@ class LockService : Service() {
     }
 
     override fun onDestroy() {
-        handler.removeCallbacks(dimRunnable)
+        handler.removeCallbacks(fadeRunnable)
         isRunning = false
         isScreenLocked = false
 
