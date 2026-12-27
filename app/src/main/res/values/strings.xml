@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">LockTouch</string>
+    <string name="accessibility_desc">Permite bloquear los botones atrás, inicio y recientes mientras ves videos. No lee la pantalla.</string>
 </resources>
