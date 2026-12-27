@@ -11,8 +11,8 @@ android {
         applicationId = "com.locktouch.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
     }
 
     // Clave fija: permite instalar versiones nuevas encima de la anterior
