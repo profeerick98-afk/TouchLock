@@ -1,0 +1,473 @@
+package com.locktouch.app
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.content.pm.ServiceInfo
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.ImageButton
+import android.widget.ImageView
+import android.widget.Toast
+import androidx.core.app.NotificationCompat
+import kotlin.math.abs
+
+class LockService : Service() {
+
+    companion object {
+        const val PREFS_NAME = "locktouch_prefs"
+        const val KEY_ALPHA = "icon_alpha"
+        const val KEY_SIZE_DP = "icon_size_dp"
+        const val KEY_UNLOCK_TAPS = "unlock_taps"
+        const val KEY_VIBRATE = "vibrate_enabled"
+        const val KEY_POS_X = "pos_x"
+        const val KEY_POS_Y = "pos_y"
+
+        const val ACTION_START = "com.locktouch.app.ACTION_START"
+        const val ACTION_UPDATE_STYLE = "com.locktouch.app.ACTION_UPDATE_STYLE"
+        const val ACTION_TOGGLE_LOCK = "com.locktouch.app.ACTION_TOGGLE_LOCK"
+        const val ACTION_STOP = "com.locktouch.app.ACTION_STOP"
+
+        private const val CHANNEL_ID = "locktouch_channel"
+        private const val NOTIFICATION_ID = 1001
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+    }
+
+    private lateinit var windowManager: WindowManager
+    private lateinit var prefs: SharedPreferences
+
+    private var floatingButton: ImageButton? = null
+    private var buttonParams: WindowManager.LayoutParams? = null
+    private var blockerView: View? = null
+
+    private var isScreenLocked = false
+    private var tapCount = 0
+    private var lastTapTime = 0L
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val dimRunnable = Runnable { applyVisualStyle() }
+
+    override fun onCreate() {
+        super.onCreate()
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_TOGGLE_LOCK -> {
+                if (isRunning) {
+                    if (isScreenLocked) unlockScreen() else lockScreen()
+                }
+                return START_STICKY
+            }
+            ACTION_UPDATE_STYLE -> {
+                applyVisualStyle()
+                return START_STICKY
+            }
+        }
+
+        if (!isRunning) {
+            isRunning = true
+            startInForeground()
+            showFloatingButton()
+        } else {
+            applyVisualStyle()
+        }
+
+        return START_STICKY
+    }
+
+    private fun startInForeground() {
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun updateNotification() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIFICATION_ID, buildNotification())
+    }
+
+    private fun buildNotification(): Notification {
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val toggleIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, LockService::class.java).apply { action = ACTION_TOGGLE_LOCK },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val stopIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, LockService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val statusText = if (isScreenLocked) {
+            "Pantalla bloqueada (encendida)"
+        } else {
+            "Listo — toca el candado flotante"
+        }
+        val toggleLabel = if (isScreenLocked) "Desbloquear" else "Bloquear"
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(if (isScreenLocked) R.drawable.ic_lock else R.drawable.ic_unlock)
+            .setContentTitle("LockTouch")
+            .setContentText(statusText)
+            .setOngoing(true)
+            .setContentIntent(openAppIntent)
+            .addAction(0, toggleLabel, toggleIntent)
+            .addAction(0, "Cerrar", stopIntent)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "LockTouch activo",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Mantiene el candado flotante activo en pantalla."
+            }
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(channel)
+        }
+    }
+
+    private fun overlayType(): Int {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+    }
+
+    private fun dpToPx(dp: Int): Int {
+        return TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            dp.toFloat(),
+            resources.displayMetrics
+        ).toInt()
+    }
+
+    private fun showFloatingButton() {
+        if (floatingButton != null) return
+
+        val sizePx = dpToPx(prefs.getInt(KEY_SIZE_DP, 56))
+        val startX = prefs.getInt(KEY_POS_X, 24)
+        val startY = prefs.getInt(KEY_POS_Y, 320)
+
+        val btn = ImageButton(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            val pad = (sizePx * 0.22f).toInt()
+            setPadding(pad, pad, pad, pad)
+            contentDescription = "LockTouch"
+        }
+
+        val params = WindowManager.LayoutParams(
+            sizePx,
+            sizePx,
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = startX
+            y = startY
+        }
+
+        setupTouchAndDrag(btn, params)
+
+        floatingButton = btn
+        buttonParams = params
+
+        applyVisualStyle()
+        windowManager.addView(btn, params)
+    }
+
+    private fun setupTouchAndDrag(btn: ImageButton, params: WindowManager.LayoutParams) {
+        val touchSlopPx = dpToPx(10)
+        var initialX = 0
+        var initialY = 0
+        var initialTouchX = 0f
+        var initialTouchY = 0f
+        var isDragging = false
+
+        btn.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    initialX = params.x
+                    initialY = params.y
+                    initialTouchX = event.rawX
+                    initialTouchY = event.rawY
+                    isDragging = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - initialTouchX).toInt()
+                    val dy = (event.rawY - initialTouchY).toInt()
+                    if (abs(dx) > touchSlopPx || abs(dy) > touchSlopPx) {
+                        isDragging = true
+                    }
+                    if (isDragging) {
+                        val metrics = resources.displayMetrics
+                        val maxX = (metrics.widthPixels - params.width).coerceAtLeast(0)
+                        val maxY = (metrics.heightPixels - params.height).coerceAtLeast(0)
+                        params.x = (initialX + dx).coerceIn(0, maxX)
+                        params.y = (initialY + dy).coerceIn(0, maxY)
+                        try {
+                            windowManager.updateViewLayout(btn, params)
+                        } catch (_: Exception) {
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (isDragging) {
+                        prefs.edit()
+                            .putInt(KEY_POS_X, params.x)
+                            .putInt(KEY_POS_Y, params.y)
+                            .apply()
+                    } else {
+                        handleButtonTap()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun handleButtonTap() {
+        if (!isScreenLocked) {
+            tapCount = 0
+            lockScreen()
+            return
+        }
+
+        val requiredTaps = prefs.getInt(KEY_UNLOCK_TAPS, 2).coerceIn(1, 3)
+        val now = System.currentTimeMillis()
+        if (now - lastTapTime > 700) {
+            tapCount = 0
+        }
+        lastTapTime = now
+        tapCount++
+
+        if (tapCount >= requiredTaps) {
+            tapCount = 0
+            unlockScreen()
+        } else {
+            highlightButtonTemporarily()
+        }
+    }
+
+    private fun lockScreen() {
+        if (isScreenLocked) return
+        isScreenLocked = true
+
+        val view = View(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            isClickable = true
+            isFocusable = false
+            setOnTouchListener { _, event ->
+                if (event.action == MotionEvent.ACTION_DOWN) {
+                    highlightButtonTemporarily()
+                }
+                true
+            }
+        }
+
+        val blockerParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        )
+
+        blockerView = view
+        windowManager.addView(view, blockerParams)
+
+        // Mantiene el candado flotante POR ENCIMA de la capa bloqueadora
+        val btn = floatingButton
+        val bParams = buttonParams
+        if (btn != null && bParams != null) {
+            try {
+                windowManager.removeView(btn)
+                windowManager.addView(btn, bParams)
+            } catch (_: Exception) {
+            }
+        }
+
+        applyVisualStyle()
+        vibrateFeedback(45)
+        updateNotification()
+
+        val taps = prefs.getInt(KEY_UNLOCK_TAPS, 2)
+        val msg = if (taps == 1) {
+            "Bloqueado · 1 toque en el candado para desbloquear"
+        } else {
+            "Bloqueado · $taps toques en el candado para desbloquear"
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun unlockScreen() {
+        if (!isScreenLocked) return
+        isScreenLocked = false
+
+        blockerView?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: Exception) {
+            }
+        }
+        blockerView = null
+
+        handler.removeCallbacks(dimRunnable)
+        applyVisualStyle()
+        vibrateFeedback(25)
+        updateNotification()
+        Toast.makeText(this, "Pantalla desbloqueada", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun highlightButtonTemporarily() {
+        handler.removeCallbacks(dimRunnable)
+        floatingButton?.alpha = 0.90f
+        handler.postDelayed(dimRunnable, 1100)
+    }
+
+    private fun applyVisualStyle() {
+        val btn = floatingButton ?: return
+        val params = buttonParams ?: return
+
+        val sizeDp = prefs.getInt(KEY_SIZE_DP, 56).coerceIn(36, 110)
+        val sizePx = dpToPx(sizeDp)
+        val alphaPercent = prefs.getInt(KEY_ALPHA, 65).coerceIn(10, 100)
+
+        val bgColor = if (isScreenLocked) {
+            Color.argb(220, 211, 47, 47) // Rojo translúcido al bloquear
+        } else {
+            Color.argb(210, 30, 136, 229) // Azul translúcido listo
+        }
+
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(bgColor)
+            setStroke(dpToPx(2), Color.argb(180, 255, 255, 255))
+        }
+
+        btn.background = bg
+        btn.setImageResource(if (isScreenLocked) R.drawable.ic_lock else R.drawable.ic_unlock)
+        val pad = (sizePx * 0.22f).toInt()
+        btn.setPadding(pad, pad, pad, pad)
+        btn.alpha = alphaPercent / 100f
+
+        if (params.width != sizePx || params.height != sizePx) {
+            params.width = sizePx
+            params.height = sizePx
+            val metrics = resources.displayMetrics
+            params.x = params.x.coerceIn(0, (metrics.widthPixels - sizePx).coerceAtLeast(0))
+            params.y = params.y.coerceIn(0, (metrics.heightPixels - sizePx).coerceAtLeast(0))
+            try {
+                windowManager.updateViewLayout(btn, params)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun vibrateFeedback(ms: Long) {
+        if (!prefs.getBoolean(KEY_VIBRATE, true)) return
+        try {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+                vm.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vibrator.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(ms)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacks(dimRunnable)
+        isRunning = false
+        isScreenLocked = false
+
+        blockerView?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: Exception) {
+            }
+        }
+        blockerView = null
+
+        floatingButton?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: Exception) {
+            }
+        }
+        floatingButton = null
+
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+}
