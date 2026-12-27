@@ -14,6 +14,7 @@ import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
@@ -26,8 +27,11 @@ import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.ImageButton
 import android.widget.ImageView
@@ -206,6 +210,11 @@ class LockService : Service() {
         }
     }
 
+    private fun overlayContext(): Context {
+        val access = LockAccessibilityService.instance
+        return if (useAccessibility && access != null) access else this
+    }
+
     private fun overlayType(): Int {
         if (useAccessibility) {
             return WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
@@ -230,7 +239,7 @@ class LockService : Service() {
         if (floatingButton != null) return
 
         val sizePx = dpToPx(prefs.getInt(KEY_SIZE_DP, 56))
-        val btn = ImageButton(this).apply {
+        val btn = ImageButton(overlayContext()).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             val pad = (sizePx * 0.22f).toInt()
             setPadding(pad, pad, pad, pad)
@@ -247,6 +256,11 @@ class LockService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                fitInsetsTypes = 0
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
         }
         placeInsideScreen(params)
 
@@ -346,16 +360,33 @@ class LockService : Service() {
         }
     }
 
-    private fun buildBlockerParams(width: Int, height: Int): WindowManager.LayoutParams {
+    private fun buildBlockerParams(isAccessibility: Boolean): WindowManager.LayoutParams {
+        val width = if (isAccessibility) {
+            WindowManager.LayoutParams.MATCH_PARENT
+        } else {
+            val dm = getRealScreenSize()
+            maxOf(dm.first, dm.second)
+        }
+        val height = if (isAccessibility) {
+            WindowManager.LayoutParams.MATCH_PARENT
+        } else {
+            val dm = getRealScreenSize()
+            maxOf(dm.first, dm.second)
+        }
+
+        // NO usar FLAG_NOT_FOCUSABLE en la capa de bloqueo: sin foco la ventana no puede
+        // ocultar ni controlar la barra de navegación ni activar el modo inmersivo pegajoso.
+        val flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+            WindowManager.LayoutParams.FLAG_FULLSCREEN
+
         return WindowManager.LayoutParams(
             width,
             height,
             overlayType(),
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            flags,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -366,6 +397,47 @@ class LockService : Service() {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             }
+        }
+    }
+
+    private fun getRealScreenSize(): Pair<Int, Int> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = activeWm.maximumWindowMetrics.bounds
+            bounds.width() to bounds.height()
+        } else {
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            activeWm.defaultDisplay.getRealMetrics(dm)
+            dm.widthPixels to dm.heightPixels
+        }
+    }
+
+    private fun applyImmersiveAndGestureBlocking(view: View) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            view.windowInsetsController?.let { controller ->
+                controller.systemBarsBehavior =
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsets.Type.systemBars())
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            view.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                )
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && view.width > 0 && view.height > 0) {
+            val edgeWidth = dpToPx(48)
+            val rects = listOf(
+                Rect(0, 0, edgeWidth, view.height),
+                Rect((view.width - edgeWidth).coerceAtLeast(0), 0, view.width, view.height)
+            )
+            view.systemGestureExclusionRects = rects
         }
     }
 
@@ -387,46 +459,49 @@ class LockService : Service() {
             ).show()
         }
 
-        val view = View(this).apply {
+        val view = View(overlayContext()).apply {
             setBackgroundColor(Color.argb(1, 0, 0, 0))
             isClickable = true
-            isFocusable = false
+            isFocusable = true
+            isFocusableInTouchMode = true
             setOnTouchListener { _, event ->
                 if (event.action == MotionEvent.ACTION_DOWN) {
                     showThenFade()
                 }
                 true
             }
+            // Bloquea el botón físico/sistema Atrás mientras la pantalla esté bloqueada
+            setOnKeyListener { _, keyCode, _ ->
+                if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_APP_SWITCH) {
+                    showThenFade()
+                    true
+                } else {
+                    false
+                }
+            }
+            addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                if (isScreenLocked) {
+                    applyImmersiveAndGestureBlocking(v)
+                }
+            }
         }
 
-        val screenWidth: Int
-        val screenHeight: Int
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = activeWm.maximumWindowMetrics.bounds
-            screenWidth = bounds.width()
-            screenHeight = bounds.height()
-        } else {
-            val dm = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            activeWm.defaultDisplay.getRealMetrics(dm)
-            screenWidth = dm.widthPixels
-            screenHeight = dm.heightPixels
-        }
-
-        // Cuadrado del lado mayor: cubre la pantalla aunque gire estando bloqueada
-        val side = maxOf(screenWidth, screenHeight)
-
-        val blockerParams = buildBlockerParams(side, side)
+        val blockerParams = buildBlockerParams(useAccessibility)
 
         blockerView = view
         try {
             activeWm.addView(view, blockerParams)
+            view.post {
+                view.requestFocus()
+                applyImmersiveAndGestureBlocking(view)
+            }
         } catch (_: Exception) {
             useAccessibility = false
             activeWm = windowManager
-            val fallbackParams = buildBlockerParams(side, side)
+            val fallbackParams = buildBlockerParams(false)
             try {
                 activeWm.addView(view, fallbackParams)
+                view.post { applyImmersiveAndGestureBlocking(view) }
             } catch (_: Exception) {
                 blockerView = null
                 isScreenLocked = false
@@ -488,6 +563,13 @@ class LockService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        blockerView?.let { v ->
+            v.post {
+                if (isScreenLocked) {
+                    applyImmersiveAndGestureBlocking(v)
+                }
+            }
+        }
         val btn = floatingButton ?: return
         val params = buttonParams ?: return
         placeInsideScreen(params)
